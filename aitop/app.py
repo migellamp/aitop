@@ -78,11 +78,11 @@ class AitopApp(App[None]):
         self.local_interval = max(1.0, local_interval)
         self.remote_interval = max(10.0, remote_interval)
 
-        self.agy = AgyCollector()
-        self.claude = ClaudeCollector()
-        self.codex = CodexCollector()
-        self.sys_collector = SystemCollector()
         self.history = HistoryStore()
+        self.agy = AgyCollector(store=self.history)
+        self.claude = ClaudeCollector(store=self.history)
+        self.codex = CodexCollector(store=self.history)
+        self.sys_collector = SystemCollector()
 
         self.snapshots: dict[str, ProviderSnapshot] = {}
         self.sys_stats: Optional[SystemStats] = None
@@ -257,16 +257,16 @@ class AitopApp(App[None]):
         hours = _TF_HOURS.get(self.timeframe, 24)
         self.quota_history = await asyncio.to_thread(self.history.get_quota_series, hours)
 
-    async def _collect_remote_async(self) -> None:
+    async def _collect_remote_async(self, force: bool = False) -> None:
         if self._syncing_remote:
             return
         self._syncing_remote = True
         self._tick_clock()
         try:
             await asyncio.gather(
-                asyncio.to_thread(self.agy.refresh_remote),
-                asyncio.to_thread(self.claude.refresh_remote),
-                asyncio.to_thread(self.codex.refresh_remote),
+                asyncio.to_thread(self.agy.refresh_remote, force),
+                asyncio.to_thread(self.claude.refresh_remote, force),
+                asyncio.to_thread(self.codex.refresh_remote, force),
             )
             await self._collect_local_async()
         finally:
@@ -554,7 +554,7 @@ class AitopApp(App[None]):
             if snap.quotas:
                 t.append("  Quota Buckets:\n", style="bold #cbd5e1")
                 for q in snap.quotas:
-                    col = quota_color(q.used_percent, q.computed_severity)
+                    col = quota_color(q.used_percent, q.computed_severity, disabled=q.disabled)
                     reset_abs = (
                         q.resets_at.astimezone().strftime("%Y-%m-%d %H:%M %Z")
                         if q.resets_at
@@ -569,13 +569,21 @@ class AitopApp(App[None]):
                             width=18,
                             show_remaining=self.show_remaining,
                             severity=q.computed_severity,
+                            disabled=q.disabled,
                         )
                     )
-                    t.append(
-                        f" {q.used_percent:5.1f}% used ({q.remaining_percent:5.1f}% left)",
-                        style=f"bold {col}",
-                    )
-                    t.append(f"  ↻ {reset_cd} ({reset_abs})\n", style="#64748b")
+                    if q.disabled:
+                        t.append(
+                            f" LOCKED ({q.disabled_reason or 'Disabled'})",
+                            style="bold #f43f5e",
+                        )
+                        t.append("\n")
+                    else:
+                        t.append(
+                            f" {q.used_percent:5.1f}% used ({q.remaining_percent:5.1f}% left)",
+                            style=f"bold {col}",
+                        )
+                        t.append(f"  ↻ {reset_cd} ({reset_abs})\n", style="#64748b")
                     # Sparkline from SQLite history if available
                     hist_pts = self.quota_history.get(q.bucket_id) or []
                     if len(hist_pts) >= 2:
@@ -655,8 +663,8 @@ class AitopApp(App[None]):
         self.query_one("#main-tabs", TabbedContent).active = tab_id
 
     def action_force_refresh(self) -> None:
-        self.notify("Refreshing live quotas & logs…", timeout=1.8)
-        self.run_worker(self._collect_remote_async(), exclusive=False)
+        self.notify("Force refreshing live quotas & logs…", timeout=1.8)
+        self.run_worker(self._collect_remote_async(force=True), exclusive=False)
 
     def action_cycle_timeframe(self) -> None:
         idx = (_TIMEFRAMES.index(self.timeframe) + 1) % len(_TIMEFRAMES)

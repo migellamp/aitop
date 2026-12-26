@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from ..history import HistoryStore
 from ..models import (
     BreakdownItem,
     LogEvent,
@@ -24,17 +25,27 @@ class ClaudeCollector:
     """Collects live 5h/weekly quotas via Anthropic OAuth API and local Claude Code logs."""
 
     USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+    MIN_POLL_INTERVAL = 180.0  # Anthropic OAuth usage endpoint strictly rate-limits frequent polling
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[HistoryStore] = None) -> None:
+        self._store = store
         self._cache = FileParseCache()
         self._quotas: list[QuotaBucket] = []
         self._breakdown: list[BreakdownItem] = []
         self._extra_meta: dict[str, str] = {}
         self._last_api_sync: Optional[datetime] = None
+        self._last_poll_attempt: float = 0.0
         self._api_latency_ms: Optional[float] = None
         self._api_error: str = ""
         self._collector_logs: list[LogEvent] = []
         self._backoff_until: float = 0.0
+        self._consecutive_429: int = 0
+        if self._store is not None:
+            cached = self._store.load_quota_cache("claude")
+            if cached:
+                self._last_api_sync, self._quotas, self._breakdown, extra = cached
+                for k, v in extra.items():
+                    self._extra_meta[str(k)] = str(v)
 
     def _claude_dir(self) -> Path:
         return safe_home() / ".claude"
@@ -58,12 +69,23 @@ class ClaudeCollector:
         if len(self._collector_logs) > 60:
             self._collector_logs = self._collector_logs[-60:]
 
-    def refresh_remote(self) -> None:
+    def refresh_remote(self, force: bool = False) -> None:
         """Query Anthropic OAuth usage endpoint for 5h & 7d utilization."""
         now = datetime.now(timezone.utc)
         now_ts = now.timestamp()
-        if now_ts < self._backoff_until:
-            return
+        if not force:
+            if now_ts < self._backoff_until:
+                return
+            if self._last_poll_attempt > 0 and (now_ts - self._last_poll_attempt) < self.MIN_POLL_INTERVAL:
+                return
+            # Avoid hitting Anthropic immediately on restart if disk cache is still fresh (< 3 min)
+            if (
+                self._last_poll_attempt == 0
+                and self._last_api_sync is not None
+                and (now - self._last_api_sync).total_seconds() < self.MIN_POLL_INTERVAL
+            ):
+                self._last_poll_attempt = self._last_api_sync.timestamp()
+                return
 
         oauth = self._read_oauth_meta()
         access_token = oauth.get("accessToken")
@@ -71,19 +93,30 @@ class ClaudeCollector:
             self._api_error = "No Claude OAuth credentials"
             return
 
+        self._last_poll_attempt = now_ts
         headers = {
             "Authorization": f"Bearer {access_token}",
             "anthropic-beta": "oauth-2025-04-20",
             "User-Agent": "claude-code/2.1",
             "Accept": "application/json",
         }
-        data, status, ms, err = http_get_json(self.USAGE_URL, headers=headers, timeout=10.0)
+        data, status, ms, err, rheaders = http_get_json(self.USAGE_URL, headers=headers, timeout=10.0)
         self._api_latency_ms = ms
 
         if data is not None and status == 200:
             self._parse_usage_response(data)
             self._last_api_sync = now
             self._api_error = ""
+            self._consecutive_429 = 0
+            self._backoff_until = 0.0
+            if self._store is not None:
+                self._store.save_quota_cache(
+                    "claude",
+                    self._quotas,
+                    now,
+                    breakdown=self._breakdown,
+                    extra=self._extra_meta,
+                )
             self._append_log(
                 LogEvent(
                     timestamp=now,
@@ -95,11 +128,17 @@ class ClaudeCollector:
             )
         else:
             if status == 429:
-                # Respect rate limit with a 90-second cooldown
-                self._backoff_until = now_ts + 90.0
-                self._api_error = "Rate limited (429) — backing off 90s"
+                self._consecutive_429 += 1
+                retry_hdr = 0
+                try:
+                    retry_hdr = int(float(rheaders.get("retry-after", "0") or 0))
+                except ValueError:
+                    retry_hdr = 0
+                cooldown = max(retry_hdr, min(600, 180 * (2 ** (self._consecutive_429 - 1))))
+                self._backoff_until = now_ts + cooldown
+                self._api_error = f"429 rate-limit (retry in {cooldown}s)"
             elif status == 401:
-                self._api_error = "OAuth token expired (run claude to refresh)"
+                self._api_error = "OAuth token expired (run `claude` to refresh)"
             else:
                 self._api_error = (err or f"HTTP {status}")[:120]
             self._append_log(
@@ -146,20 +185,55 @@ class ClaudeCollector:
                 )
             )
 
-        # Extract severity map from `limits` array if present
+        # Extract severity & active flags from `limits` array if present
         sev_map: dict[str, str] = {}
+        active_map: dict[str, bool] = {}
         for lim in data.get("limits") or []:
             if isinstance(lim, dict):
-                sev_map[str(lim.get("kind") or "")] = str(lim.get("severity") or "normal")
+                kind = str(lim.get("kind") or "")
+                sev_map[kind] = str(lim.get("severity") or "normal")
+                if "is_active" in lim:
+                    active_map[kind] = bool(lim["is_active"])
 
-        _add_bucket(
-            "claude-5h",
-            "Claude Plan",
-            "5h Session",
-            "5h",
-            data.get("five_hour"),
-            sev_map.get("session", "normal"),
+        seven_day_obj = data.get("seven_day") if isinstance(data.get("seven_day"), dict) else {}
+        seven_day_util = seven_day_obj.get("utilization_precise")
+        if seven_day_util is None:
+            seven_day_util = seven_day_obj.get("utilization")
+        weekly_exhausted = seven_day_util is not None and float(seven_day_util) >= 100.0
+
+        five_hour_obj = data.get("five_hour") if isinstance(data.get("five_hour"), dict) else None
+        five_hour_locked = bool(
+            (five_hour_obj and five_hour_obj.get("locked_reason"))
+            or (weekly_exhausted and active_map.get("session") is False)
+            or weekly_exhausted
         )
+
+        if five_hour_obj is not None:
+            if five_hour_locked:
+                buckets.append(
+                    QuotaBucket(
+                        provider="claude",
+                        bucket_id="claude-5h",
+                        group="Claude Plan",
+                        label="5h Session",
+                        window="5h",
+                        used_percent=100.0,
+                        remaining_percent=0.0,
+                        resets_at=parse_iso_dt(five_hour_obj.get("resets_at")),
+                        severity="critical",
+                        disabled=True,
+                        disabled_reason=str(five_hour_obj.get("locked_reason") or "Weekly limit hit"),
+                    )
+                )
+            else:
+                _add_bucket(
+                    "claude-5h",
+                    "Claude Plan",
+                    "5h Session",
+                    "5h",
+                    five_hour_obj,
+                    sev_map.get("session", "normal"),
+                )
         _add_bucket(
             "claude-weekly",
             "Claude Plan",

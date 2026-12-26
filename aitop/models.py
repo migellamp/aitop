@@ -21,9 +21,13 @@ class QuotaBucket:
     resets_at: Optional[datetime] = None
     description: str = ""
     severity: str = "normal"  # "normal", "warning", "critical"
+    disabled: bool = False
+    disabled_reason: str = ""
 
     @property
     def computed_severity(self) -> str:
+        if self.disabled:
+            return "critical"
         if self.severity in ("warning", "critical"):
             return self.severity
         if self.used_percent >= 90.0:

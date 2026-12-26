@@ -42,15 +42,15 @@ _BRAILLE_BITS = (
 )
 
 
-def quota_color(used_percent: float, severity: str = "normal") -> str:
+def quota_color(used_percent: float, severity: str = "normal", disabled: bool = False) -> str:
     """Return hex color for a quota utilization percentage."""
-    if severity == "critical" or used_percent >= 90.0:
-        return "#f43f5e"  # Rose Red
-    if severity == "warning" or used_percent >= 70.0:
-        return "#facc15"  # Amber Yellow
-    if used_percent >= 45.0:
-        return "#38bdf8"  # Sky Blue
-    return "#22c55e"      # Emerald Green
+    if disabled or severity == "critical" or used_percent >= 90.0:
+        return "#f43f5e"  # Rose Red (<=10% left or locked)
+    if used_percent >= 75.0:
+        return "#fb923c"  # Deep Orange (11-25% left)
+    if severity == "warning" or used_percent >= 50.0:
+        return "#facc15"  # Amber Yellow (26-50% left)
+    return "#22c55e"      # Emerald Green (>50% left)
 
 
 def render_quota_bar(
@@ -59,9 +59,15 @@ def render_quota_bar(
     width: int = 20,
     show_remaining: bool = False,
     severity: str = "normal",
+    disabled: bool = False,
 ) -> Text:
     """Render a smooth sub-character horizontal quota progress bar."""
     width = max(8, width)
+    if disabled:
+        bar = Text()
+        bar.append("╳" * width, style="#9f1239")
+        return bar
+
     display_pct = remaining_percent if show_remaining else used_percent
     pct_clamped = max(0.0, min(100.0, display_pct))
     color = quota_color(used_percent, severity)

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from ..history import HistoryStore
 from ..models import LogEvent, ProviderSnapshot, QuotaBucket, SessionInfo, TokenEvent
 from ..pricing import estimate_cost_usd, fmt_tokens, parse_iso_dt
 from .base import FileParseCache, aggregate_token_stats, http_get_json, safe_home
@@ -18,18 +19,28 @@ class CodexCollector:
     """Collects live 5h/weekly quotas and token logs from OpenAI Codex CLI."""
 
     USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+    MIN_POLL_INTERVAL = 120.0
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[HistoryStore] = None) -> None:
+        self._store = store
         self._cache = FileParseCache()
         self._api_quotas: list[QuotaBucket] = []
         self._local_quotas: list[QuotaBucket] = []
         self._plan_type: str = ""
         self._credits_info: str = ""
         self._last_api_sync: Optional[datetime] = None
+        self._last_poll_attempt: float = 0.0
         self._api_latency_ms: Optional[float] = None
         self._api_error: str = ""
         self._collector_logs: list[LogEvent] = []
         self._backoff_until: float = 0.0
+        self._consecutive_429: int = 0
+        if self._store is not None:
+            cached = self._store.load_quota_cache("codex")
+            if cached:
+                self._last_api_sync, self._api_quotas, _, extra = cached
+                self._plan_type = str(extra.get("plan_type") or "")
+                self._credits_info = str(extra.get("credits") or "")
 
     def _codex_dir(self) -> Path:
         env_home = os.environ.get("CODEX_HOME")
@@ -55,12 +66,15 @@ class CodexCollector:
         if len(self._collector_logs) > 60:
             self._collector_logs = self._collector_logs[-60:]
 
-    def refresh_remote(self) -> None:
+    def refresh_remote(self, force: bool = False) -> None:
         """Query ChatGPT Codex backend usage API if OAuth tokens exist."""
         now = datetime.now(timezone.utc)
         now_ts = now.timestamp()
-        if now_ts < self._backoff_until:
-            return
+        if not force:
+            if now_ts < self._backoff_until:
+                return
+            if self._last_poll_attempt > 0 and (now_ts - self._last_poll_attempt) < self.MIN_POLL_INTERVAL:
+                return
 
         auth = self._read_auth()
         tokens = auth.get("tokens") if isinstance(auth.get("tokens"), dict) else {}
@@ -69,6 +83,7 @@ class CodexCollector:
         if not access_token:
             return
 
+        self._last_poll_attempt = now_ts
         headers = {
             "Authorization": f"Bearer {access_token}",
             "User-Agent": "codex-cli/1.0",
@@ -77,13 +92,22 @@ class CodexCollector:
         if account_id:
             headers["ChatGPT-Account-Id"] = str(account_id)
 
-        data, status, ms, err = http_get_json(self.USAGE_URL, headers=headers, timeout=10.0)
+        data, status, ms, err, rheaders = http_get_json(self.USAGE_URL, headers=headers, timeout=10.0)
         self._api_latency_ms = ms
 
         if data is not None and status == 200:
             self._parse_api_usage(data)
             self._last_api_sync = now
             self._api_error = ""
+            self._consecutive_429 = 0
+            self._backoff_until = 0.0
+            if self._store is not None:
+                self._store.save_quota_cache(
+                    "codex",
+                    self._api_quotas,
+                    now,
+                    extra={"plan_type": self._plan_type, "credits": self._credits_info},
+                )
             self._append_log(
                 LogEvent(
                     timestamp=now,
@@ -95,8 +119,15 @@ class CodexCollector:
             )
         else:
             if status == 429:
-                self._backoff_until = now_ts + 90.0
-                self._api_error = "Rate limited (429)"
+                self._consecutive_429 += 1
+                retry_hdr = 0
+                try:
+                    retry_hdr = int(float(rheaders.get("retry-after", "0") or 0))
+                except ValueError:
+                    retry_hdr = 0
+                cooldown = max(retry_hdr, min(600, 120 * (2 ** (self._consecutive_429 - 1))))
+                self._backoff_until = now_ts + cooldown
+                self._api_error = f"429 rate-limit (retry in {cooldown}s)"
             elif status == 401:
                 self._api_error = "Codex token expired (run `codex login`)"
             else:
@@ -171,6 +202,17 @@ class CodexCollector:
                 self._credits_info = f"${bal}" if bal is not None else "Available"
             else:
                 self._credits_info = "None"
+
+        # If weekly limit is exhausted, mark 5h bucket as disabled/locked
+        weekly_hit = any(b.window == "weekly" and b.used_percent >= 100.0 for b in buckets)
+        if weekly_hit:
+            for b in buckets:
+                if b.window == "5h":
+                    b.disabled = True
+                    b.disabled_reason = "Weekly limit hit"
+                    b.used_percent = 100.0
+                    b.remaining_percent = 0.0
+                    b.severity = "critical"
 
         self._api_quotas = buckets
 

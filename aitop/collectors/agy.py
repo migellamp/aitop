@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from ..history import HistoryStore
 from ..models import LogEvent, ProviderSnapshot, QuotaBucket, SessionInfo, TokenEvent
 from ..pricing import estimate_cost_usd, fmt_tokens, parse_iso_dt
 from .base import FileParseCache, aggregate_token_stats, safe_home
@@ -63,7 +64,8 @@ def _extract_json_from_output(output: str) -> Optional[dict[str, Any]]:
 class AgyCollector:
     """Collects live quota, token usage, conversations, and logs from Antigravity CLI."""
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[HistoryStore] = None) -> None:
+        self._store = store
         self._cache = FileParseCache()
         self._quotas: list[QuotaBucket] = []
         self._conv_meta: dict[str, dict[str, Any]] = {}
@@ -72,6 +74,10 @@ class AgyCollector:
         self._api_error: str = ""
         self._collector_logs: list[LogEvent] = []
         self._quota_description: str = ""
+        if self._store is not None:
+            cached = self._store.load_quota_cache("agy")
+            if cached:
+                self._last_api_sync, self._quotas, _, _ = cached
 
     def _find_binary(self) -> Optional[str]:
         found = shutil.which("agy")
@@ -85,7 +91,7 @@ class AgyCollector:
     def _brain_dir(self) -> Path:
         return safe_home() / ".gemini" / "antigravity-cli" / "brain"
 
-    def refresh_remote(self) -> None:
+    def refresh_remote(self, force: bool = False) -> None:
         """Query `agy usage --json` and `agy conversations list`."""
         now = datetime.now(timezone.utc)
         binary = self._find_binary()
@@ -109,6 +115,8 @@ class AgyCollector:
                 self._parse_usage_json(data)
                 self._last_api_sync = now
                 self._api_error = ""
+                if self._store is not None:
+                    self._store.save_quota_cache("agy", self._quotas, now)
                 self._append_log(
                     LogEvent(
                         timestamp=now,
@@ -202,13 +210,47 @@ class AgyCollector:
                 if ("claude" in gname.lower() or "gpt" in gname.lower())
                 else gname
             )
-            for b in grp.get("buckets") or []:
+            raw_buckets = grp.get("buckets") or []
+            weekly_exhausted = any(
+                str(b.get("window") or "").lower() == "weekly"
+                and (
+                    b.get("remaining_fraction") is not None
+                    and float(b.get("remaining_fraction")) <= 0.0
+                )
+                for b in raw_buckets
+                if isinstance(b, dict)
+            )
+            for b in raw_buckets:
+                if not isinstance(b, dict):
+                    continue
                 bid = str(b.get("id") or f"{short_group}-{b.get('window', '')}")
                 window = str(b.get("window") or "other").lower()
-                rem_frac = float(b.get("remaining_fraction", 1.0))
-                rem_pct = max(0.0, min(100.0, rem_frac * 100.0))
-                used_pct = max(0.0, min(100.0, 100.0 - rem_pct))
-                label = "5h Limit" if window == "5h" else "Weekly Limit" if window == "weekly" else str(b.get("name") or window)
+                is_disabled = bool(b.get("disabled", False)) or (
+                    window == "5h" and weekly_exhausted
+                )
+                raw_rem = b.get("remaining_fraction")
+                rem_frac = 1.0 if raw_rem is None else float(raw_rem)
+                if is_disabled:
+                    rem_pct = 0.0
+                    used_pct = 100.0
+                else:
+                    rem_pct = max(0.0, min(100.0, rem_frac * 100.0))
+                    used_pct = max(0.0, min(100.0, 100.0 - rem_pct))
+                label = (
+                    "5h Limit"
+                    if window == "5h"
+                    else "Weekly Limit"
+                    if window == "weekly"
+                    else str(b.get("name") or window)
+                )
+                desc = str(b.get("description") or "")
+                disabled_reason = (
+                    "Weekly limit hit"
+                    if is_disabled and ("weekly" in desc.lower() or weekly_exhausted)
+                    else "Disabled"
+                    if is_disabled
+                    else ""
+                )
                 buckets.append(
                     QuotaBucket(
                         provider="agy",
@@ -219,7 +261,10 @@ class AgyCollector:
                         used_percent=round(used_pct, 2),
                         remaining_percent=round(rem_pct, 2),
                         resets_at=parse_iso_dt(b.get("reset_time")),
-                        description=str(b.get("description") or ""),
+                        description=desc,
+                        severity="critical" if (is_disabled or used_pct >= 90.0) else "normal",
+                        disabled=is_disabled,
+                        disabled_reason=disabled_reason,
                     )
                 )
         # Sort so 5h comes before weekly within each group

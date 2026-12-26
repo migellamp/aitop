@@ -44,32 +44,39 @@ def http_get_json(
     url: str,
     headers: dict[str, str],
     timeout: float = 10.0,
-) -> tuple[Optional[dict[str, Any]], Optional[int], float, str]:
-    """Perform an HTTP GET returning (json_data, status_code, latency_ms, error_msg)."""
+) -> tuple[Optional[dict[str, Any]], Optional[int], float, str, dict[str, str]]:
+    """Perform an HTTP GET returning (json_data, status_code, latency_ms, error_msg, resp_headers)."""
     t0 = time.monotonic()
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             ms = (time.monotonic() - t0) * 1000.0
-            return json.loads(raw), resp.status, ms, ""
+            rheaders = {k.lower(): v for k, v in resp.headers.items()}
+            return json.loads(raw), resp.status, ms, "", rheaders
     except urllib.error.HTTPError as e:
         ms = (time.monotonic() - t0) * 1000.0
+        rheaders = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
         body = ""
         try:
             body = e.read().decode("utf-8", errors="replace")[:200]
         except Exception:
             pass
-        return None, e.code, ms, f"HTTP {e.code}: {body.strip() or e.reason}"
+        return None, e.code, ms, f"HTTP {e.code}: {body.strip() or e.reason}", rheaders
     except Exception as e:
         ms = (time.monotonic() - t0) * 1000.0
-        return None, None, ms, str(e)
+        return None, None, ms, str(e), {}
 
 
 def aggregate_token_stats(snapshot: ProviderSnapshot, events: list[TokenEvent]) -> None:
     """Populate aggregate token & cost counters on a ProviderSnapshot from TokenEvents."""
     now = datetime.now(timezone.utc)
-    start_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_today = (
+        datetime.now()
+        .astimezone()
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+    )
     cutoff_5h = now - timedelta(hours=5)
     cutoff_7d = now - timedelta(days=7)
 

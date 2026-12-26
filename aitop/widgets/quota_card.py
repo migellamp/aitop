@@ -91,18 +91,22 @@ class ProviderQuotaCard(Static):
         # Quotas section
         if snap.quotas:
             last_group = ""
-            bar_w = max(10, min(26, avail_w - 22))
+            groups_count = len({b.group for b in snap.quotas})
+            exhausted_groups = {
+                b.group for b in snap.quotas if b.window == "weekly" and b.used_percent >= 100.0
+            }
+            bar_w = max(8, min(22, avail_w - 26))
             for q in snap.quotas:
                 # Print group subheader when multiple groups exist (e.g. AGY Gemini vs 3P)
-                groups_count = len({b.group for b in snap.quotas})
                 if groups_count > 1 and q.group != last_group:
                     last_group = q.group
-                    t.append(f"▸ {q.group}\n", style="bold #cbd5e1")
+                    t.append(f"▸ {q.group}", style="bold #cbd5e1")
+                    if q.group in exhausted_groups:
+                        t.append("  EXHAUSTED", style="bold #f43f5e")
+                    t.append("\n")
 
                 w_tag = "5h " if q.window == "5h" else "7d " if q.window == "weekly" else "lim"
-                val_pct = q.remaining_percent if self._show_remaining else q.used_percent
-                pct_str = f"{val_pct:5.1f}%"
-                col = quota_color(q.used_percent, q.computed_severity)
+                col = quota_color(q.used_percent, q.computed_severity, disabled=q.disabled)
                 reset_str = fmt_countdown(q.resets_at, now)
 
                 t.append(f" {w_tag} ", style="bold #94a3b8")
@@ -113,26 +117,36 @@ class ProviderQuotaCard(Static):
                         width=bar_w,
                         show_remaining=self._show_remaining,
                         severity=q.computed_severity,
+                        disabled=q.disabled,
                     )
                 )
-                t.append(f" {pct_str}", style=f"bold {col}")
-                if reset_str != "—" and avail_w >= 34:
-                    t.append(f" ↻{reset_str}", style="#64748b")
-                t.append("\n")
+                if q.disabled:
+                    t.append(" LOCKED", style="bold #f43f5e")
+                    if avail_w >= 36:
+                        reason = q.disabled_reason or "Disabled"
+                        t.append(f" ({reason[:16]})", style="#94a3b8")
+                    t.append("\n")
+                else:
+                    val_pct = q.remaining_percent if self._show_remaining else q.used_percent
+                    unit = "left" if self._show_remaining else "used"
+                    pct_str = f"{val_pct:5.1f}% {unit}"
+                    t.append(f" {pct_str}", style=f"bold {col}")
+                    if reset_str != "—" and avail_w >= 36:
+                        t.append(f" ↻{reset_str}", style="#64748b")
+                    t.append("\n")
 
-                if not self._compact and avail_w >= 36:
-                    # Subtle secondary detail line (other pct)
-                    other = (
-                        f"{q.used_percent:.1f}% used"
-                        if self._show_remaining
-                        else f"{q.remaining_percent:.1f}% left"
-                    )
-                    if q.window == "weekly" and q.resets_at:
-                        reset_local = q.resets_at.astimezone().strftime("%b %d %H:%M")
-                        t.append(f"     {other} · resets {reset_local}\n", style="#475569")
-                    elif q.resets_at:
-                        reset_local = q.resets_at.astimezone().strftime("%H:%M")
-                        t.append(f"     {other} · resets {reset_local}\n", style="#475569")
+                    if not self._compact and avail_w >= 36:
+                        other = (
+                            f"{q.used_percent:.1f}% used"
+                            if self._show_remaining
+                            else f"{q.remaining_percent:.1f}% left"
+                        )
+                        if q.window == "weekly" and q.resets_at:
+                            reset_local = q.resets_at.astimezone().strftime("%b %d %H:%M")
+                            t.append(f"     {other} · resets {reset_local}\n", style="#475569")
+                        elif q.resets_at:
+                            reset_local = q.resets_at.astimezone().strftime("%H:%M")
+                            t.append(f"     {other} · resets {reset_local}\n", style="#475569")
         else:
             if snap.status == "standby":
                 t.append("\n  Waiting for provider setup\n", style="#94a3b8")
