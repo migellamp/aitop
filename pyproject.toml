@@ -3,17 +3,59 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "aitop"
+name = "aitop-tui"
 version = "1.0.0"
-description = "Real-time interactive AI server monitor TUI for Antigravity (AGY), Claude Code, and Codex"
+description = "Real-time interactive AI server monitor TUI for Antigravity (AGY), Claude Code, and OpenAI Codex"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.10"
+authors = [
+    { name = "Migel Aulia Mandiri Putra" },
+]
+keywords = [
+    "tui",
+    "textual",
+    "ai",
+    "monitoring",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "quota",
+    "tokens",
+    "terminal",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Monitoring",
+    "Topic :: Terminals",
+]
 dependencies = [
     "textual>=0.80.0",
     "psutil>=5.9.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/migellamp/aitop"
+Repository = "https://github.com/migellamp/aitop"
+Issues = "https://github.com/migellamp/aitop/issues"
+
 [project.scripts]
 aitop = "aitop.__main__:main"
+aitop-tui = "aitop.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["aitop*"]
+
+[tool.setuptools.package-data]
+aitop = ["*.tcss"]

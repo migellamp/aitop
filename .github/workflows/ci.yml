@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and build tools
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install .
+
+      - name: Verify wheel includes styles.tcss
+        run: |
+          python -m build --wheel
+          python -c "
+          import glob, zipfile
+          whl = glob.glob('dist/*.whl')[0]
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+              assert any(n.endswith('styles.tcss') for n in names), f'styles.tcss missing in {names}'
+              print('Wheel OK:', whl, len(names), 'files')
+          "
+
+      - name: Run headless Textual TUI smoke test
+        run: |
+          aitop --version
+          python -c "
+          import asyncio
+          from aitop.app import AitopApp
+
+          async def smoke():
+              app = AitopApp(local_interval=60.0, remote_interval=60.0)
+              async with app.run_test(size=(130, 38)) as pilot:
+                  await pilot.pause(0.5)
+                  for key in ['2', 't', 'f', 'u', '3', '4', '5', '1', 'd', '?', 'escape']:
+                      await pilot.press(key)
+                      await pilot.pause(0.1)
+
+          asyncio.run(smoke())
+          print('Headless TUI smoke test passed!')
+          "

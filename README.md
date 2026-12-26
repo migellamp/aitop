@@ -6,6 +6,7 @@
 
 Monitor **5-hour & weekly rate-limit quotas**, **live token usage**, **terminal charts**, **sessions**, **unified logs**, and **server AI processes** across **Antigravity (AGY)**, **Claude Code**, and **OpenAI Codex** — built for SSH servers, Proxmox LXCs, tmux, and Zellij panes.
 
+[![CI](https://img.shields.io/github/actions/workflow/status/migellamp/aitop/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/migellamp/aitop/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Textual TUI](https://img.shields.io/badge/TUI-Textual-38bdf8?style=for-the-badge)](https://textual.textualize.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
@@ -137,22 +138,44 @@ flowchart LR
 - **Python 3.10+** (`python3-venv`)
 - Any terminal with TrueColor & Unicode support (Zellij, tmux, Ghostty, WezTerm, Kitty, Alacritty, iTerm2, Windows Terminal)
 
-### Quick Setup
+### Option 1: One-Liner Install *(Recommended — Linux & macOS)*
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/migellamp/aitop/main/install.sh | bash
+```
+
+To uninstall later:
+```bash
+curl -fsSL https://raw.githubusercontent.com/migellamp/aitop/main/install.sh | bash -s -- --uninstall
+```
+
+### Option 2: `pipx` or `uv` *(Directly from GitHub)*
+
+```bash
+# Install globally in an isolated environment
+pipx install git+https://github.com/migellamp/aitop.git
+
+# Or with uv (fast!)
+uv tool install git+https://github.com/migellamp/aitop.git
+
+# Or run once without installing (like npx)
+uvx --from git+https://github.com/migellamp/aitop.git aitop
+```
+
+### Option 3: From PyPI *(once released)*
+
+```bash
+pipx install aitop-tui   # installs `aitop` command
+uvx aitop-tui            # run instantly without installing
+```
+
+### Option 4: Manual Clone (Development)
 
 ```bash
 git clone https://github.com/migellamp/aitop.git
 cd aitop
-
 python3 -m venv .venv
-.venv/bin/pip install textual psutil
-echo "$PWD" > .venv/lib/python3.*/site-packages/aitop.pth
-
-mkdir -p ~/.local/bin
-cat << EOF > ~/.local/bin/aitop
-#!/usr/bin/env bash
-exec "$PWD/.venv/bin/python" -m aitop "\$@"
-EOF
-chmod +x ~/.local/bin/aitop
+.venv/bin/pip install -e .
 ```
 
 Make sure `~/.local/bin` is in your `$PATH`, then run:
@@ -203,7 +226,8 @@ aitop --version            # Show version
 - [ ] Configurable threshold alerts (terminal bell / desktop webhook when 5h or weekly quota hits 85%+)
 - [ ] Export reports (CSV / JSON summary)
 - [ ] Custom themes & `~/.config/aitop/config.toml`
-- [ ] Publish to **PyPI** (`pipx install aitop`) & **Homebrew**
+- [x] One-liner installer (`curl | bash`) & PyPI Trusted Publishing workflow (`aitop-tui`)
+- [ ] Publish v1.0.0 to **PyPI** (`pipx install aitop-tui` / `uvx aitop-tui`) & **Homebrew Tap**
 
 ---
 
