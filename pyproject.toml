@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aitop-tui"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Real-time interactive AI server monitor TUI for Antigravity (AGY), Claude Code, and OpenAI Codex"
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,7 +25,7 @@ keywords = [
     "terminal",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
@@ -45,6 +45,12 @@ dependencies = [
     "psutil>=5.9.0",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
 [project.urls]
 Homepage = "https://github.com/migellamp/aitop"
 Repository = "https://github.com/migellamp/aitop"
@@ -54,8 +60,22 @@ Issues = "https://github.com/migellamp/aitop/issues"
 aitop = "aitop.__main__:main"
 aitop-tui = "aitop.__main__:main"
 
+[tool.setuptools.dynamic]
+version = { attr = "aitop.__version__" }
+
 [tool.setuptools.packages.find]
 include = ["aitop*"]
 
 [tool.setuptools.package-data]
 aitop = ["*.tcss"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]

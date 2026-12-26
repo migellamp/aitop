@@ -11,14 +11,40 @@ import psutil
 from ..models import ProcessInfo, SystemStats
 
 _AI_KEYWORDS: list[tuple[str, str]] = [
-    ("agy", "agy"),
     ("antigravity", "agy"),
-    ("language_server", "agy"),
+    ("agy", "agy"),
     ("claude", "claude"),
     ("codex", "codex"),
-    ("tokenatlas", "system"),
-    ("herdr", "system"),
 ]
+
+
+def match_ai_process(name: str, cmdline: str) -> str:
+    """Return provider id if a process belongs to an AI CLI/daemon, else ''."""
+    lower_cmd = cmdline.lower()
+    lower_name = name.lower()
+    if "aitop" in lower_cmd or "aitop" in lower_name:
+        return ""
+
+    # Match Antigravity language servers specifically (avoid tagging unrelated LSPs)
+    if "language_server" in lower_name or "language_server" in lower_cmd:
+        if "antigravity" in lower_cmd or "/agy" in lower_cmd:
+            return "agy"
+        return ""
+
+    padded_cmd = f" {lower_cmd} "
+    for kw, prov in _AI_KEYWORDS:
+        if kw == "agy":
+            if (
+                lower_name == "agy"
+                or lower_name.startswith("agy-")
+                or "/agy " in padded_cmd
+                or lower_cmd.endswith("/agy")
+                or " agy " in padded_cmd
+            ):
+                return prov
+        elif kw in lower_name or f"/{kw}" in lower_cmd or f" {kw} " in padded_cmd:
+            return prov
+    return ""
 
 
 class SystemCollector:
@@ -53,17 +79,9 @@ class SystemCollector:
                 name = str(info.get("name") or "")
                 cmd_list = info.get("cmdline") or []
                 cmdline = " ".join(cmd_list) if cmd_list else name
-                lower_cmd = cmdline.lower()
-                lower_name = name.lower()
 
-                matched_provider = ""
-                for kw, prov in _AI_KEYWORDS:
-                    if kw in lower_name or f"/{kw}" in lower_cmd or f" {kw} " in f" {lower_cmd} ":
-                        matched_provider = prov
-                        break
+                matched_provider = match_ai_process(name, cmdline)
                 if not matched_provider:
-                    continue
-                if "aitop" in lower_cmd:
                     continue
 
                 mem_info = info.get("memory_info")

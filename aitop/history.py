@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from .models import BreakdownItem, ProviderSnapshot, QuotaBucket
 from .pricing import parse_iso_dt
@@ -22,17 +24,26 @@ class HistoryStore:
             base.mkdir(parents=True, exist_ok=True)
             db_path = base / "history.db"
         self.db_path = db_path
+        self._lock = threading.Lock()
         self._last_recorded: dict[str, float] = {}
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         try:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS quota_history (
@@ -70,6 +81,10 @@ class HistoryStore:
                     )
                     """
                 )
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
         except sqlite3.Error:
             pass
 
@@ -106,7 +121,7 @@ class HistoryStore:
             "extra": extra or {},
         }
         try:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute(
                     """
                     INSERT INTO quota_cache (provider, synced_at, payload_json)
@@ -125,7 +140,7 @@ class HistoryStore:
     ) -> Optional[tuple[datetime, list[QuotaBucket], list[BreakdownItem], dict[str, Any]]]:
         """Load last verified remote quota payload if available."""
         try:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 row = conn.execute(
                     "SELECT synced_at, payload_json FROM quota_cache WHERE provider = ?",
                     (provider,),
@@ -168,27 +183,28 @@ class HistoryStore:
         quota_rows: list[tuple[int, str, str, str, float, float]] = []
         tok_rows: list[tuple[int, str, int, int, float]] = []
 
-        for prov, snap in snapshots.items():
-            for q in snap.quotas:
-                key = f"q:{q.bucket_id}"
-                last = self._last_recorded.get(key, 0.0)
-                if now_ts - last >= min_interval_sec:
-                    used = 100.0 if q.disabled else q.used_percent
-                    rem = 0.0 if q.disabled else q.remaining_percent
-                    quota_rows.append((now_ts, prov, q.bucket_id, q.window, used, rem))
-                    self._last_recorded[key] = float(now_ts)
-            tkey = f"t:{prov}"
-            if now_ts - self._last_recorded.get(tkey, 0.0) >= min_interval_sec:
-                tok_rows.append(
-                    (now_ts, prov, snap.tokens_today, snap.tokens_5h, snap.total_cost_usd)
-                )
-                self._last_recorded[tkey] = float(now_ts)
+        with self._lock:
+            for prov, snap in snapshots.items():
+                for q in snap.quotas:
+                    key = f"q:{q.bucket_id}"
+                    last = self._last_recorded.get(key, 0.0)
+                    if now_ts - last >= min_interval_sec:
+                        used = 100.0 if q.disabled else q.used_percent
+                        rem = 0.0 if q.disabled else q.remaining_percent
+                        quota_rows.append((now_ts, prov, q.bucket_id, q.window, used, rem))
+                        self._last_recorded[key] = float(now_ts)
+                tkey = f"t:{prov}"
+                if now_ts - self._last_recorded.get(tkey, 0.0) >= min_interval_sec:
+                    tok_rows.append(
+                        (now_ts, prov, snap.tokens_today, snap.tokens_5h, snap.total_cost_usd)
+                    )
+                    self._last_recorded[tkey] = float(now_ts)
 
         if not quota_rows and not tok_rows:
             return
 
         try:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 if quota_rows:
                     conn.executemany(
                         "INSERT INTO quota_history (ts, provider, bucket_id, window, used_percent, remaining_percent) "
@@ -215,7 +231,7 @@ class HistoryStore:
         cutoff = int((datetime.now(timezone.utc) - timedelta(hours=hours)).timestamp())
         result: dict[str, list[tuple[int, float]]] = {}
         try:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 if bucket_ids:
                     placeholders = ",".join("?" for _ in bucket_ids)
                     rows = conn.execute(

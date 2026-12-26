@@ -328,7 +328,9 @@ def render_stacked_bar_chart(
 
 
 def render_braille_line_chart(
-    series_list: Sequence[tuple[str, Sequence[float], str]],
+    series_list: Sequence[
+        tuple[str, Sequence[float] | Sequence[tuple[int | float, float]], str]
+    ],
     width: int = 56,
     height: int = 8,
     y_min: float = 0.0,
@@ -336,8 +338,14 @@ def render_braille_line_chart(
     y_suffix: str = "%",
     x_start_label: str = "",
     x_end_label: str = "now",
+    x_min: float | None = None,
+    x_max: float | None = None,
 ) -> Text:
-    """Render a multi-series high-resolution 2x4 Unicode Braille line chart."""
+    """Render a multi-series high-resolution 2x4 Unicode Braille line chart.
+
+    Each series accepts either plain y-values (evenly spaced) or timestamped
+    ``(timestamp, value)`` pairs (plotted proportionally along the time axis).
+    """
     height = max(4, height)
     y_axis_w = 6
     plot_cols = max(12, width - y_axis_w - 2)
@@ -349,6 +357,19 @@ def render_braille_line_chart(
     grid_color: list[list[str]] = [[""] * plot_cols for _ in range(height)]
 
     span = max(1e-6, y_max - y_min)
+
+    def _is_ts_series(vals: Sequence[float] | Sequence[tuple[int | float, float]]) -> bool:
+        return bool(vals) and isinstance(vals[0], tuple)
+
+    # Determine time range when timestamped series are provided
+    all_ts: list[float] = []
+    for _name, vals, _color in series_list:
+        if _is_ts_series(vals):
+            for pt in vals:
+                all_ts.append(float(pt[0]))  # type: ignore[index]
+    t_lo = float(x_min) if x_min is not None else (min(all_ts) if all_ts else 0.0)
+    t_hi = float(x_max) if x_max is not None else (max(all_ts) if all_ts else 0.0)
+    t_span = t_hi - t_lo
 
     def _plot_px(x: int, y: int, color: str) -> None:
         if x < 0 or x >= px_w or y < 0 or y >= px_h:
@@ -371,14 +392,40 @@ def render_braille_line_chart(
     for _name, vals, color in series_list:
         if not vals:
             continue
-        if len(vals) == 1:
-            v = max(y_min, min(y_max, vals[0]))
+        if _is_ts_series(vals):
+            ts_pts: list[tuple[float, float]] = [
+                (float(p[0]), float(p[1])) for p in vals  # type: ignore[index]
+            ]
+            if len(ts_pts) == 1 or t_span <= 0.0:
+                v = max(y_min, min(y_max, ts_pts[-1][1]))
+                y = int(round(((v - y_min) / span) * (px_h - 1)))
+                if t_span <= 0.0:
+                    _draw_line(0, y, px_w - 1, y, color)
+                else:
+                    tx = max(0.0, min(1.0, (ts_pts[0][0] - t_lo) / t_span))
+                    x = int(round(tx * (px_w - 1)))
+                    _draw_line(max(0, x - 2), y, min(px_w - 1, x + 2), y, color)
+                continue
+            pts: list[tuple[int, int]] = []
+            for raw_t, raw_v in ts_pts:
+                tx = max(0.0, min(1.0, (raw_t - t_lo) / t_span))
+                v = max(y_min, min(y_max, raw_v))
+                x = int(round(tx * (px_w - 1)))
+                y = int(round(((v - y_min) / span) * (px_h - 1)))
+                pts.append((x, y))
+            for i in range(len(pts) - 1):
+                _draw_line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], color)
+            continue
+
+        num_vals: list[float] = [float(v) for v in vals]  # type: ignore[arg-type]
+        if len(num_vals) == 1:
+            v = max(y_min, min(y_max, num_vals[0]))
             y = int(round(((v - y_min) / span) * (px_h - 1)))
             _draw_line(0, y, px_w - 1, y, color)
             continue
-        pts: list[tuple[int, int]] = []
-        n = len(vals)
-        for i, raw_v in enumerate(vals):
+        pts = []
+        n = len(num_vals)
+        for i, raw_v in enumerate(num_vals):
             v = max(y_min, min(y_max, raw_v))
             x = int(round((i / (n - 1)) * (px_w - 1)))
             y = int(round(((v - y_min) / span) * (px_h - 1)))
@@ -412,7 +459,7 @@ def render_braille_line_chart(
     out.append(" " * y_axis_w, style="#64748b")
     out.append("└" + "─" * plot_cols + "\n", style="#334155")
 
-    # X labels + legend row
+    # X labels + wrapped legend
     if x_start_label or x_end_label:
         pad = max(1, plot_cols - len(x_start_label) - len(x_end_label))
         out.append(
@@ -420,12 +467,25 @@ def render_braille_line_chart(
             style="#64748b",
         )
 
-    # Legend
-    out.append(" " * (y_axis_w + 1))
+    # Legend with line wrapping so labels never clip horizontally
+    indent = " " * (y_axis_w + 1)
+    max_line_w = max(20, width - y_axis_w - 2)
+    cur_w = 0
+    out.append(indent)
     for name, vals, color in series_list:
-        latest = f"{vals[-1]:.0f}{y_suffix}" if vals else "—"
+        if vals:
+            last_v = float(vals[-1][1]) if _is_ts_series(vals) else float(vals[-1])  # type: ignore[index,arg-type]
+            latest = f"{last_v:.0f}{y_suffix}"
+        else:
+            latest = "—"
+        entry_txt = f"{name}:{latest}  "
+        entry_w = 2 + len(entry_txt)
+        if cur_w > 0 and cur_w + entry_w > max_line_w:
+            out.append("\n" + indent)
+            cur_w = 0
         out.append("● ", style=color)
-        out.append(f"{name}:{latest}  ", style="#cbd5e1")
+        out.append(entry_txt, style="#cbd5e1")
+        cur_w += entry_w
     return out
 
 

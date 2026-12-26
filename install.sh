@@ -72,15 +72,9 @@ if ! "$PYTHON_BIN" -m venv "$INSTALL_DIR/.venv" 2>/dev/null; then
     error "Failed to create venv. On Debian/Ubuntu run: sudo apt install python3-venv"
 fi
 
-info "Installing dependencies (textual, psutil)..."
+info "Installing aitop and dependencies..."
 "$INSTALL_DIR/.venv/bin/pip" install --quiet --upgrade pip
-"$INSTALL_DIR/.venv/bin/pip" install --quiet --no-build-isolation --no-deps "$INSTALL_DIR" 2>/dev/null || {
-    "$INSTALL_DIR/.venv/bin/pip" install --quiet textual psutil
-    SITE_DIR=$("$INSTALL_DIR/.venv/bin/python" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-    echo "$INSTALL_DIR" > "$SITE_DIR/aitop.pth"
-}
-# Ensure runtime deps are always present
-"$INSTALL_DIR/.venv/bin/pip" install --quiet textual psutil
+"$INSTALL_DIR/.venv/bin/pip" install --quiet "$INSTALL_DIR"
 
 # 5. Install CLI launcher
 cat << EOF > "$BIN_PATH"

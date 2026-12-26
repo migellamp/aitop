@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
+import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -26,9 +30,11 @@ class ClaudeCollector:
 
     USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
     MIN_POLL_INTERVAL = 180.0  # Anthropic OAuth usage endpoint strictly rate-limits frequent polling
+    KEYCHAIN_CACHE_TTL = 60.0
 
     def __init__(self, store: Optional[HistoryStore] = None) -> None:
         self._store = store
+        self._lock = threading.Lock()
         self._cache = FileParseCache()
         self._quotas: list[QuotaBucket] = []
         self._breakdown: list[BreakdownItem] = []
@@ -40,6 +46,7 @@ class ClaudeCollector:
         self._collector_logs: list[LogEvent] = []
         self._backoff_until: float = 0.0
         self._consecutive_429: int = 0
+        self._keychain_cache: tuple[float, dict[str, Any]] = (0.0, {})
         if self._store is not None:
             cached = self._store.load_quota_cache("claude")
             if cached:
@@ -50,50 +57,91 @@ class ClaudeCollector:
     def _claude_dir(self) -> Path:
         return safe_home() / ".claude"
 
-    def _read_oauth_meta(self) -> dict[str, Any]:
-        cred_path = self._claude_dir() / ".credentials.json"
-        if not cred_path.exists():
+    def _read_keychain_oauth(self, force: bool = False) -> dict[str, Any]:
+        """Read Claude Code OAuth metadata from macOS Keychain (in-memory only, cached)."""
+        if sys.platform != "darwin":
             return {}
+        now_m = time.monotonic()
+        with self._lock:
+            cached_ts, cached_val = self._keychain_cache
+        if not force and cached_ts > 0.0 and (now_m - cached_ts) < self.KEYCHAIN_CACHE_TTL:
+            return dict(cached_val)
+        result: dict[str, Any] = {}
         try:
-            with cred_path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            oauth = data.get("claudeAiOauth")
-            if isinstance(oauth, dict):
-                return oauth
+            proc = subprocess.run(
+                [
+                    "security",
+                    "find-generic-password",
+                    "-s",
+                    "Claude Code-credentials",
+                    "-w",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout.strip())
+                oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
+                if isinstance(oauth, dict):
+                    result = oauth
         except Exception:
             pass
-        return {}
+        with self._lock:
+            self._keychain_cache = (now_m, dict(result))
+        return result
+
+    def _read_oauth_meta(self, force_keychain: bool = False) -> dict[str, Any]:
+        cred_path = self._claude_dir() / ".credentials.json"
+        if cred_path.exists():
+            try:
+                with cred_path.open("r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                oauth = data.get("claudeAiOauth")
+                if isinstance(oauth, dict) and oauth.get("accessToken"):
+                    return oauth
+            except Exception:
+                pass
+        return self._read_keychain_oauth(force=force_keychain)
 
     def _append_log(self, ev: LogEvent) -> None:
-        self._collector_logs.append(ev)
-        if len(self._collector_logs) > 60:
-            self._collector_logs = self._collector_logs[-60:]
+        with self._lock:
+            self._collector_logs.append(ev)
+            if len(self._collector_logs) > 60:
+                self._collector_logs = self._collector_logs[-60:]
 
     def refresh_remote(self, force: bool = False) -> None:
         """Query Anthropic OAuth usage endpoint for 5h & 7d utilization."""
         now = datetime.now(timezone.utc)
         now_ts = now.timestamp()
+        with self._lock:
+            backoff_until = self._backoff_until
+            last_poll_attempt = self._last_poll_attempt
+            last_api_sync = self._last_api_sync
         if not force:
-            if now_ts < self._backoff_until:
+            if now_ts < backoff_until:
                 return
-            if self._last_poll_attempt > 0 and (now_ts - self._last_poll_attempt) < self.MIN_POLL_INTERVAL:
+            if last_poll_attempt > 0 and (now_ts - last_poll_attempt) < self.MIN_POLL_INTERVAL:
                 return
             # Avoid hitting Anthropic immediately on restart if disk cache is still fresh (< 3 min)
             if (
-                self._last_poll_attempt == 0
-                and self._last_api_sync is not None
-                and (now - self._last_api_sync).total_seconds() < self.MIN_POLL_INTERVAL
+                last_poll_attempt == 0
+                and last_api_sync is not None
+                and (now - last_api_sync).total_seconds() < self.MIN_POLL_INTERVAL
             ):
-                self._last_poll_attempt = self._last_api_sync.timestamp()
+                with self._lock:
+                    self._last_poll_attempt = last_api_sync.timestamp()
                 return
 
-        oauth = self._read_oauth_meta()
+        oauth = self._read_oauth_meta(force_keychain=force)
         access_token = oauth.get("accessToken")
         if not access_token:
-            self._api_error = "No Claude OAuth credentials"
+            with self._lock:
+                self._api_error = "No Claude OAuth credentials"
             return
 
-        self._last_poll_attempt = now_ts
+        with self._lock:
+            self._last_poll_attempt = now_ts
         headers = {
             "Authorization": f"Bearer {access_token}",
             "anthropic-beta": "oauth-2025-04-20",
@@ -101,21 +149,26 @@ class ClaudeCollector:
             "Accept": "application/json",
         }
         data, status, ms, err, rheaders = http_get_json(self.USAGE_URL, headers=headers, timeout=10.0)
-        self._api_latency_ms = ms
 
         if data is not None and status == 200:
-            self._parse_usage_response(data)
-            self._last_api_sync = now
-            self._api_error = ""
-            self._consecutive_429 = 0
-            self._backoff_until = 0.0
+            buckets, breakdown, extra_updates = self._parse_usage_response(data)
+            with self._lock:
+                self._api_latency_ms = ms
+                self._quotas = buckets
+                self._breakdown = breakdown
+                self._extra_meta.update(extra_updates)
+                self._last_api_sync = now
+                self._api_error = ""
+                self._consecutive_429 = 0
+                self._backoff_until = 0.0
+                extra_copy = dict(self._extra_meta)
             if self._store is not None:
                 self._store.save_quota_cache(
                     "claude",
-                    self._quotas,
+                    buckets,
                     now,
-                    breakdown=self._breakdown,
-                    extra=self._extra_meta,
+                    breakdown=breakdown,
+                    extra=extra_copy,
                 )
             self._append_log(
                 LogEvent(
@@ -123,35 +176,40 @@ class ClaudeCollector:
                     provider="claude",
                     level="INFO",
                     source="oauth-api",
-                    message=f"Usage API 200 OK ({len(self._quotas)} limits) in {ms:.0f}ms",
+                    message=f"Usage API 200 OK ({len(buckets)} limits) in {ms:.0f}ms",
                 )
             )
         else:
-            if status == 429:
-                self._consecutive_429 += 1
-                retry_hdr = 0
-                try:
-                    retry_hdr = int(float(rheaders.get("retry-after", "0") or 0))
-                except ValueError:
+            with self._lock:
+                self._api_latency_ms = ms
+                if status == 429:
+                    self._consecutive_429 += 1
                     retry_hdr = 0
-                cooldown = max(retry_hdr, min(600, 180 * (2 ** (self._consecutive_429 - 1))))
-                self._backoff_until = now_ts + cooldown
-                self._api_error = f"429 rate-limit (retry in {cooldown}s)"
-            elif status == 401:
-                self._api_error = "OAuth token expired (run `claude` to refresh)"
-            else:
-                self._api_error = (err or f"HTTP {status}")[:120]
+                    try:
+                        retry_hdr = int(float(rheaders.get("retry-after", "0") or 0))
+                    except ValueError:
+                        retry_hdr = 0
+                    cooldown = max(retry_hdr, min(600, 180 * (2 ** (self._consecutive_429 - 1))))
+                    self._backoff_until = now_ts + cooldown
+                    api_err = f"429 rate-limit (retry in {cooldown}s)"
+                elif status == 401:
+                    api_err = "OAuth token expired (run `claude` to refresh)"
+                else:
+                    api_err = (err or f"HTTP {status}")[:120]
+                self._api_error = api_err
             self._append_log(
                 LogEvent(
                     timestamp=now,
                     provider="claude",
                     level="WARN",
                     source="oauth-api",
-                    message=f"Usage API failed: {self._api_error}",
+                    message=f"Usage API failed: {api_err}",
                 )
             )
 
-    def _parse_usage_response(self, data: dict[str, Any]) -> None:
+    def _parse_usage_response(
+        self, data: dict[str, Any]
+    ) -> tuple[list[QuotaBucket], list[BreakdownItem], dict[str, str]]:
         buckets: list[QuotaBucket] = []
 
         def _add_bucket(
@@ -257,8 +315,6 @@ class ClaudeCollector:
             data.get("seven_day_opus"),
         )
 
-        self._quotas = buckets
-
         # Parse 7-day breakdown (Claude Code, Chats, Cowork, Other)
         bd_items: list[BreakdownItem] = []
         bd = data.get("seven_day_breakdown") or {}
@@ -271,15 +327,17 @@ class ClaudeCollector:
                         percent=pct,
                     )
                 )
-        self._breakdown = bd_items
 
         extra = data.get("extra_usage") or {}
         spend = data.get("spend") or {}
         used_amt = spend.get("used") or {}
         minor = used_amt.get("amount_minor") or 0
         exp = used_amt.get("exponent") or 2
-        self._extra_meta["extra_usage"] = "enabled" if extra.get("is_enabled") else "disabled"
-        self._extra_meta["spend_used"] = f"${minor / (10 ** exp):.2f}"
+        extra_updates = {
+            "extra_usage": "enabled" if extra.get("is_enabled") else "disabled",
+            "spend_used": f"${minor / (10 ** exp):.2f}",
+        }
+        return buckets, bd_items, extra_updates
 
     def _parse_project_jsonl(
         self, path: Path
@@ -290,6 +348,7 @@ class ClaudeCollector:
         session_id = path.stem
         project_slug = path.parent.name
         project_name = project_slug.replace("-", "/").lstrip("/") or "default"
+        resolved_cwd = ""
         first_prompt = ""
         latest_ts: Optional[datetime] = None
         latest_model = ""
@@ -308,6 +367,8 @@ class ClaudeCollector:
                         continue
 
                     rtype = str(rec.get("type") or "")
+                    if not resolved_cwd and isinstance(rec.get("cwd"), str) and rec["cwd"].strip():
+                        resolved_cwd = rec["cwd"].strip()
                     ts = parse_iso_dt(rec.get("timestamp"))
                     if ts and (latest_ts is None or ts > latest_ts):
                         latest_ts = ts
@@ -438,15 +499,17 @@ class ClaudeCollector:
             except OSError:
                 latest_ts = datetime.now(timezone.utc)
 
+        final_project = resolved_cwd or project_name
+        project_short = Path(resolved_cwd).name if resolved_cwd else project_name
         now = datetime.now(timezone.utc)
         is_active = (now - latest_ts).total_seconds() < 300
         sess = SessionInfo(
             provider="claude",
             session_id=session_id,
-            title=first_prompt or f"{project_name} ({session_id[:8]})",
+            title=first_prompt or f"{project_short} ({session_id[:8]})",
             status="active" if is_active else "idle",
             model=latest_model,
-            project=project_name,
+            project=final_project,
             updated_at=latest_ts,
             size_bytes=path.stat().st_size if path.exists() else 0,
             turns=turns,
@@ -543,8 +606,17 @@ class ClaudeCollector:
         else:
             auth_detail = "Not signed in"
 
+        with self._lock:
+            quotas = list(self._quotas)
+            breakdown = list(self._breakdown)
+            collector_logs = list(self._collector_logs)
+            extra_meta = dict(self._extra_meta)
+            last_api_sync = self._last_api_sync
+            api_latency_ms = self._api_latency_ms
+            api_error = self._api_error
+
         all_events: list[TokenEvent] = []
-        all_logs: list[LogEvent] = list(self._collector_logs)
+        all_logs: list[LogEvent] = collector_logs
         sessions: list[SessionInfo] = []
         valid_paths: set[str] = set()
 
@@ -591,20 +663,20 @@ class ClaudeCollector:
         if not installed:
             status = "standby"
             detail = "Claude CLI not installed"
-        elif self._quotas and not self._api_error:
+        elif quotas and not api_error:
             status = "live"
             detail = "OAuth API + Local Logs"
-        elif self._quotas and self._api_error:
+        elif quotas and api_error:
             status = "stale"
-            detail = self._api_error[:50]
+            detail = api_error[:50]
         elif authenticated:
             status = "local-only"
-            detail = self._api_error[:50] or "Waiting for OAuth API"
+            detail = api_error[:50] or "Waiting for OAuth API"
         else:
             status = "standby"
             detail = "Run `claude` to authenticate"
 
-        meta = dict(self._extra_meta)
+        meta = extra_meta
         meta["binary"] = binary or "not found"
         meta["tier"] = rate_tier or "default"
         meta["session_files"] = str(active_sess_files)
@@ -619,8 +691,8 @@ class ClaudeCollector:
             authenticated=authenticated,
             auth_detail=auth_detail,
             data_dir=str(cdir),
-            quotas=list(self._quotas),
-            breakdown=list(self._breakdown),
+            quotas=quotas,
+            breakdown=breakdown,
             token_events=all_events,
             sessions=sessions,
             logs=all_logs[:250],
@@ -628,9 +700,9 @@ class ClaudeCollector:
                 active_sess_files, sum(1 for s in sessions if s.status == "active")
             ),
             last_local_sync=now,
-            last_api_sync=self._last_api_sync,
-            api_latency_ms=self._api_latency_ms,
-            api_error=self._api_error,
+            last_api_sync=last_api_sync,
+            api_latency_ms=api_latency_ms,
+            api_error=api_error,
             extra_meta=meta,
         )
         aggregate_token_stats(snap, all_events)

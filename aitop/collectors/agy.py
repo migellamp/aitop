@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +67,7 @@ class AgyCollector:
 
     def __init__(self, store: Optional[HistoryStore] = None) -> None:
         self._store = store
+        self._lock = threading.Lock()
         self._cache = FileParseCache()
         self._quotas: list[QuotaBucket] = []
         self._conv_meta: dict[str, dict[str, Any]] = {}
@@ -88,15 +90,26 @@ class AgyCollector:
             return str(fallback)
         return None
 
+    def _brain_dirs(self) -> list[Path]:
+        gemini_dir = safe_home() / ".gemini"
+        return [
+            gemini_dir / "antigravity-cli" / "brain",
+            gemini_dir / "antigravity" / "brain",
+        ]
+
     def _brain_dir(self) -> Path:
-        return safe_home() / ".gemini" / "antigravity-cli" / "brain"
+        for d in self._brain_dirs():
+            if d.exists():
+                return d
+        return self._brain_dirs()[0]
 
     def refresh_remote(self, force: bool = False) -> None:
         """Query `agy usage --json` and `agy conversations list`."""
         now = datetime.now(timezone.utc)
         binary = self._find_binary()
         if not binary:
-            self._api_error = "agy binary not found"
+            with self._lock:
+                self._api_error = "agy binary not found"
             return
 
         # 1. Quota usage
@@ -109,27 +122,32 @@ class AgyCollector:
                 timeout=14,
             )
             ms = (time.monotonic() - t0) * 1000.0
-            self._api_latency_ms = ms
             data = _extract_json_from_output(proc.stdout)
             if proc.returncode == 0 and data and data.get("status") == "SUCCESS":
-                self._parse_usage_json(data)
-                self._last_api_sync = now
-                self._api_error = ""
+                buckets, desc = self._parse_usage_json(data)
+                with self._lock:
+                    self._api_latency_ms = ms
+                    self._quotas = buckets
+                    self._quota_description = desc
+                    self._last_api_sync = now
+                    self._api_error = ""
                 if self._store is not None:
-                    self._store.save_quota_cache("agy", self._quotas, now)
+                    self._store.save_quota_cache("agy", buckets, now)
                 self._append_log(
                     LogEvent(
                         timestamp=now,
                         provider="agy",
                         level="INFO",
                         source="usage-cli",
-                        message=f"Quota refreshed ({len(self._quotas)} buckets) in {ms:.0f}ms",
+                        message=f"Quota refreshed ({len(buckets)} buckets) in {ms:.0f}ms",
                     )
                 )
             else:
                 err_tail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip().splitlines()
                 msg = err_tail[-1][:140] if err_tail else f"exit {proc.returncode}"
-                self._api_error = msg
+                with self._lock:
+                    self._api_latency_ms = ms
+                    self._api_error = msg
                 self._append_log(
                     LogEvent(
                         timestamp=now,
@@ -140,25 +158,28 @@ class AgyCollector:
                     )
                 )
         except subprocess.TimeoutExpired:
-            self._api_error = "agy usage timed out (14s)"
+            with self._lock:
+                self._api_error = "agy usage timed out (14s)"
             self._append_log(
                 LogEvent(
                     timestamp=now,
                     provider="agy",
                     level="WARN",
                     source="usage-cli",
-                    message=self._api_error,
+                    message="agy usage timed out (14s)",
                 )
             )
         except Exception as e:
-            self._api_error = str(e)[:140]
+            err_msg = str(e)[:140]
+            with self._lock:
+                self._api_error = err_msg
             self._append_log(
                 LogEvent(
                     timestamp=now,
                     provider="agy",
                     level="ERROR",
                     source="usage-cli",
-                    message=f"agy usage error: {self._api_error}",
+                    message=f"agy usage error: {err_msg}",
                 )
             )
 
@@ -171,6 +192,7 @@ class AgyCollector:
                 timeout=10,
             )
             if proc2.returncode == 0 and proc2.stdout:
+                local_tz = datetime.now().astimezone().tzinfo
                 parsed: dict[str, dict[str, Any]] = {}
                 for line in proc2.stdout.splitlines():
                     m = _CONV_LINE_RE.match(line.strip())
@@ -178,8 +200,10 @@ class AgyCollector:
                         cid = m.group("id")
                         mod_dt = None
                         try:
-                            mod_dt = datetime.strptime(m.group("mod"), "%Y-%m-%d %H:%M").replace(
-                                tzinfo=timezone.utc
+                            mod_dt = (
+                                datetime.strptime(m.group("mod"), "%Y-%m-%d %H:%M")
+                                .replace(tzinfo=local_tz)
+                                .astimezone(timezone.utc)
                             )
                         except ValueError:
                             pass
@@ -190,14 +214,15 @@ class AgyCollector:
                             "title": m.group("title").strip() or cid[:12],
                         }
                 if parsed:
-                    self._conv_meta = parsed
+                    with self._lock:
+                        self._conv_meta = parsed
         except Exception:
             pass
 
-    def _parse_usage_json(self, data: dict[str, Any]) -> None:
+    def _parse_usage_json(self, data: dict[str, Any]) -> tuple[list[QuotaBucket], str]:
         cmd = data.get("command") or {}
         cdata = cmd.get("data") or {}
-        self._quota_description = str(cdata.get("description") or "")
+        quota_desc = str(cdata.get("description") or "")
         groups = cdata.get("groups") or []
         buckets: list[QuotaBucket] = []
 
@@ -270,7 +295,7 @@ class AgyCollector:
         # Sort so 5h comes before weekly within each group
         order = {"5h": 0, "weekly": 1}
         buckets.sort(key=lambda b: (0 if "Gemini" in b.group else 1, order.get(b.window, 2)))
-        self._quotas = buckets
+        return buckets, quota_desc
 
     def _parse_transcript(self, path: Path) -> tuple[list[TokenEvent], list[LogEvent], dict[str, Any]]:
         events: list[TokenEvent] = []
@@ -390,24 +415,43 @@ class AgyCollector:
         return events, logs, meta
 
     def _append_log(self, ev: LogEvent) -> None:
-        self._collector_logs.append(ev)
-        if len(self._collector_logs) > 60:
-            self._collector_logs = self._collector_logs[-60:]
+        with self._lock:
+            self._collector_logs.append(ev)
+            if len(self._collector_logs) > 60:
+                self._collector_logs = self._collector_logs[-60:]
 
     def collect_local(self) -> ProviderSnapshot:
         """Scan local AGY transcripts and combine with latest quota snapshot."""
         now = datetime.now(timezone.utc)
         binary = self._find_binary()
-        brain_dir = self._brain_dir()
-        installed = binary is not None or brain_dir.exists()
+        brain_dirs = [d for d in self._brain_dirs() if d.exists()]
+        primary_brain = brain_dirs[0] if brain_dirs else self._brain_dirs()[0]
+        installed = binary is not None or bool(brain_dirs)
+
+        with self._lock:
+            quotas = list(self._quotas)
+            conv_meta = dict(self._conv_meta)
+            collector_logs = list(self._collector_logs)
+            last_api_sync = self._last_api_sync
+            api_latency_ms = self._api_latency_ms
+            api_error = self._api_error
 
         all_events: list[TokenEvent] = []
-        all_logs: list[LogEvent] = list(self._collector_logs)
+        all_logs: list[LogEvent] = collector_logs
         sessions_by_id: dict[str, SessionInfo] = {}
         valid_paths: set[str] = set()
 
-        if brain_dir.exists():
-            for conv_dir in brain_dir.iterdir():
+        for brain_dir in brain_dirs:
+            project_lbl = (
+                "antigravity-cli"
+                if "antigravity-cli" in str(brain_dir)
+                else "antigravity"
+            )
+            try:
+                conv_dirs = list(brain_dir.iterdir())
+            except OSError:
+                continue
+            for conv_dir in conv_dirs:
                 if not conv_dir.is_dir():
                     continue
                 tpath = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
@@ -421,18 +465,23 @@ class AgyCollector:
                 all_events.extend(evs)
                 all_logs.extend(lgs)
                 cid = meta["session_id"]
-                cm = self._conv_meta.get(cid, {})
+                cm = conv_meta.get(cid, {})
                 updated = meta["updated_at"] or cm.get("updated_at")
                 is_active = cm.get("status") == "active" or (
                     updated is not None and (now - updated).total_seconds() < 300
                 )
+                prev_sess = sessions_by_id.get(cid)
+                if prev_sess is not None and prev_sess.updated_at and (
+                    updated is None or prev_sess.updated_at >= updated
+                ):
+                    continue
                 sessions_by_id[cid] = SessionInfo(
                     provider="agy",
                     session_id=cid,
                     title=cm.get("title") or meta["title"],
                     status="active" if is_active else "idle",
                     model=meta["model"],
-                    project="antigravity-cli",
+                    project=project_lbl,
                     updated_at=updated,
                     size_bytes=max(meta["size_bytes"], int(cm.get("size_bytes") or 0)),
                     turns=meta["turns"],
@@ -445,7 +494,7 @@ class AgyCollector:
         self._cache.prune(valid_paths)
 
         # Include conversations known via CLI list that aren't in local brain scan
-        for cid, cm in self._conv_meta.items():
+        for cid, cm in conv_meta.items():
             if cid not in sessions_by_id:
                 sessions_by_id[cid] = SessionInfo(
                     provider="agy",
@@ -467,18 +516,18 @@ class AgyCollector:
         if not installed:
             status = "standby"
             detail = "agy CLI not found"
-        elif self._quotas and not self._api_error:
+        elif quotas and not api_error:
             status = "live"
             detail = "Quota API + Transcripts"
-        elif self._quotas and self._api_error:
+        elif quotas and api_error:
             status = "stale"
-            detail = f"Cached quota ({self._api_error[:45]})"
+            detail = f"Cached quota ({api_error[:45]})"
         elif all_events:
             status = "local-only"
-            detail = self._api_error[:50] or "Waiting for agy usage"
+            detail = api_error[:50] or "Waiting for agy usage"
         else:
             status = "standby"
-            detail = self._api_error[:50] or "Waiting for first poll"
+            detail = api_error[:50] or "Waiting for first poll"
 
         snap = ProviderSnapshot(
             provider="agy",
@@ -487,22 +536,22 @@ class AgyCollector:
             status_detail=detail,
             plan="Google Antigravity",
             installed=installed,
-            authenticated=bool(self._quotas) or installed,
-            auth_detail="CLI authenticated" if self._quotas else "CLI local",
-            data_dir=str(brain_dir),
-            quotas=list(self._quotas),
+            authenticated=bool(quotas) or installed,
+            auth_detail="CLI authenticated" if quotas else "CLI local",
+            data_dir=str(primary_brain),
+            quotas=quotas,
             token_events=all_events,
             sessions=sessions,
             logs=all_logs[:250],
             active_sessions=sum(1 for s in sessions if s.status == "active"),
             last_local_sync=now,
-            last_api_sync=self._last_api_sync,
-            api_latency_ms=self._api_latency_ms,
-            api_error=self._api_error,
+            last_api_sync=last_api_sync,
+            api_latency_ms=api_latency_ms,
+            api_error=api_error,
             extra_meta={
                 "binary": binary or "not found",
                 "conversations": str(len(sessions)),
-                "quota_groups": str(len({q.group for q in self._quotas})),
+                "quota_groups": str(len({q.group for q in quotas})),
             },
         )
         aggregate_token_stats(snap, all_events)

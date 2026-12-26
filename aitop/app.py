@@ -45,7 +45,7 @@ from .widgets import (
 )
 
 _TIMEFRAMES = ["1h", "24h", "7d", "30d"]
-_TF_HOURS = {"1h": 2, "24h": 24, "7d": 168, "30d": 720}
+_TF_HOURS = {"1h": 1, "24h": 24, "7d": 168, "30d": 720}
 _PROVIDERS = ["all", "agy", "claude", "codex"]
 _LOG_FILTERS = ["all", "agy", "claude", "codex", "system"]
 
@@ -69,6 +69,7 @@ class AitopApp(App[None]):
         Binding("d", "toggle_compact", "Compact"),
         Binding("p", "toggle_pause", "Pause"),
         Binding("/", "focus_search", "Search", show=False),
+        Binding("escape", "blur_search", "Unfocus", show=False),
         Binding("?", "show_help", "Help"),
         Binding("q", "quit", "Quit"),
     ]
@@ -219,7 +220,7 @@ class AitopApp(App[None]):
         await self._collect_remote_async()
 
     def _tick_clock(self) -> None:
-        # Keep header clock and reset countdowns alive every second
+        # Keep header clock and quota reset countdowns alive every second
         self.query_one("#telemetry-header", TelemetryHeader).update_state(
             self.snapshots,
             self.sys_stats,
@@ -227,6 +228,10 @@ class AitopApp(App[None]):
             syncing=self._syncing_remote,
             show_remaining=self.show_remaining,
         )
+        for cid in ("#card-agy", "#card-claude", "#card-codex"):
+            card = self.query_one(cid, ProviderQuotaCard)
+            if card._snapshot is not None:
+                card.refresh()
 
     def _tick_local(self) -> None:
         if not self.paused:
@@ -529,11 +534,15 @@ class AitopApp(App[None]):
             t.append(f"━━ {snap.display_name} [{snap.status.upper()}] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n", style=f"bold {accent}")
             t.append(f"  Plan / Auth : {snap.plan}  ·  {snap.auth_detail}\n", style="#cbd5e1")
             t.append(f"  Data Path   : {snap.data_dir}\n", style="#94a3b8")
-            sync_info = (
-                f"{fmt_age(snap.last_api_sync, now)} ({snap.api_latency_ms:.0f}ms)"
-                if snap.last_api_sync and snap.api_latency_ms
-                else "not synced yet"
-            )
+            if snap.last_api_sync:
+                lat = (
+                    f" ({snap.api_latency_ms:.0f}ms)"
+                    if snap.api_latency_ms is not None
+                    else " (cached)"
+                )
+                sync_info = f"{fmt_age(snap.last_api_sync, now)}{lat}"
+            else:
+                sync_info = "not synced yet"
             t.append(f"  API Sync    : {sync_info}", style="#94a3b8")
             if snap.api_error:
                 t.append(f"  ⚠ {snap.api_error}", style="#facc15")
@@ -699,6 +708,10 @@ class AitopApp(App[None]):
     def action_focus_search(self) -> None:
         self.query_one("#main-tabs", TabbedContent).active = "tab-logs"
         self.query_one("#log-search", Input).focus()
+
+    def action_blur_search(self) -> None:
+        if isinstance(self.focused, Input):
+            self.set_focus(None)
 
     def action_show_help(self) -> None:
         self.push_screen(HelpModal())

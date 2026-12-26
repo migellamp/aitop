@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -23,6 +24,7 @@ class CodexCollector:
 
     def __init__(self, store: Optional[HistoryStore] = None) -> None:
         self._store = store
+        self._lock = threading.Lock()
         self._cache = FileParseCache()
         self._api_quotas: list[QuotaBucket] = []
         self._local_quotas: list[QuotaBucket] = []
@@ -62,18 +64,31 @@ class CodexCollector:
         return {}
 
     def _append_log(self, ev: LogEvent) -> None:
-        self._collector_logs.append(ev)
-        if len(self._collector_logs) > 60:
-            self._collector_logs = self._collector_logs[-60:]
+        with self._lock:
+            self._collector_logs.append(ev)
+            if len(self._collector_logs) > 60:
+                self._collector_logs = self._collector_logs[-60:]
 
     def refresh_remote(self, force: bool = False) -> None:
         """Query ChatGPT Codex backend usage API if OAuth tokens exist."""
         now = datetime.now(timezone.utc)
         now_ts = now.timestamp()
+        with self._lock:
+            backoff_until = self._backoff_until
+            last_poll_attempt = self._last_poll_attempt
+            last_api_sync = self._last_api_sync
         if not force:
-            if now_ts < self._backoff_until:
+            if now_ts < backoff_until:
                 return
-            if self._last_poll_attempt > 0 and (now_ts - self._last_poll_attempt) < self.MIN_POLL_INTERVAL:
+            if last_poll_attempt > 0 and (now_ts - last_poll_attempt) < self.MIN_POLL_INTERVAL:
+                return
+            if (
+                last_poll_attempt == 0
+                and last_api_sync is not None
+                and (now - last_api_sync).total_seconds() < self.MIN_POLL_INTERVAL
+            ):
+                with self._lock:
+                    self._last_poll_attempt = last_api_sync.timestamp()
                 return
 
         auth = self._read_auth()
@@ -83,7 +98,8 @@ class CodexCollector:
         if not access_token:
             return
 
-        self._last_poll_attempt = now_ts
+        with self._lock:
+            self._last_poll_attempt = now_ts
         headers = {
             "Authorization": f"Bearer {access_token}",
             "User-Agent": "codex-cli/1.0",
@@ -93,20 +109,24 @@ class CodexCollector:
             headers["ChatGPT-Account-Id"] = str(account_id)
 
         data, status, ms, err, rheaders = http_get_json(self.USAGE_URL, headers=headers, timeout=10.0)
-        self._api_latency_ms = ms
 
         if data is not None and status == 200:
-            self._parse_api_usage(data)
-            self._last_api_sync = now
-            self._api_error = ""
-            self._consecutive_429 = 0
-            self._backoff_until = 0.0
+            buckets, plan_type, credits_info = self._parse_api_usage(data)
+            with self._lock:
+                self._api_latency_ms = ms
+                self._api_quotas = buckets
+                self._plan_type = plan_type
+                self._credits_info = credits_info
+                self._last_api_sync = now
+                self._api_error = ""
+                self._consecutive_429 = 0
+                self._backoff_until = 0.0
             if self._store is not None:
                 self._store.save_quota_cache(
                     "codex",
-                    self._api_quotas,
+                    buckets,
                     now,
-                    extra={"plan_type": self._plan_type, "credits": self._credits_info},
+                    extra={"plan_type": plan_type, "credits": credits_info},
                 )
             self._append_log(
                 LogEvent(
@@ -114,36 +134,40 @@ class CodexCollector:
                     provider="codex",
                     level="INFO",
                     source="wham-api",
-                    message=f"Codex usage 200 OK ({len(self._api_quotas)} windows) in {ms:.0f}ms",
+                    message=f"Codex usage 200 OK ({len(buckets)} windows) in {ms:.0f}ms",
                 )
             )
         else:
-            if status == 429:
-                self._consecutive_429 += 1
-                retry_hdr = 0
-                try:
-                    retry_hdr = int(float(rheaders.get("retry-after", "0") or 0))
-                except ValueError:
+            with self._lock:
+                self._api_latency_ms = ms
+                if status == 429:
+                    self._consecutive_429 += 1
                     retry_hdr = 0
-                cooldown = max(retry_hdr, min(600, 120 * (2 ** (self._consecutive_429 - 1))))
-                self._backoff_until = now_ts + cooldown
-                self._api_error = f"429 rate-limit (retry in {cooldown}s)"
-            elif status == 401:
-                self._api_error = "Codex token expired (run `codex login`)"
-            else:
-                self._api_error = (err or f"HTTP {status}")[:120]
+                    try:
+                        retry_hdr = int(float(rheaders.get("retry-after", "0") or 0))
+                    except ValueError:
+                        retry_hdr = 0
+                    cooldown = max(retry_hdr, min(600, 120 * (2 ** (self._consecutive_429 - 1))))
+                    self._backoff_until = now_ts + cooldown
+                    api_err = f"429 rate-limit (retry in {cooldown}s)"
+                elif status == 401:
+                    api_err = "Codex token expired (run `codex login`)"
+                else:
+                    api_err = (err or f"HTTP {status}")[:120]
+                self._api_error = api_err
             self._append_log(
                 LogEvent(
                     timestamp=now,
                     provider="codex",
                     level="WARN",
                     source="wham-api",
-                    message=f"Codex usage API failed: {self._api_error}",
+                    message=f"Codex usage API failed: {api_err}",
                 )
             )
 
-    def _parse_api_usage(self, data: dict[str, Any]) -> None:
-        self._plan_type = str(data.get("plan_type") or "").title()
+    def _parse_api_usage(self, data: dict[str, Any]) -> tuple[list[QuotaBucket], str, str]:
+        plan_type = str(data.get("plan_type") or "").title()
+        credits_info = ""
         buckets: list[QuotaBucket] = []
 
         rl = data.get("rate_limit") or {}
@@ -196,12 +220,12 @@ class CodexCollector:
         credits = data.get("credits")
         if isinstance(credits, dict):
             if credits.get("unlimited"):
-                self._credits_info = "Unlimited"
+                credits_info = "Unlimited"
             elif credits.get("has_credits"):
                 bal = credits.get("balance")
-                self._credits_info = f"${bal}" if bal is not None else "Available"
+                credits_info = f"${bal}" if bal is not None else "Available"
             else:
-                self._credits_info = "None"
+                credits_info = "None"
 
         # If weekly limit is exhausted, mark 5h bucket as disabled/locked
         weekly_hit = any(b.window == "weekly" and b.used_percent >= 100.0 for b in buckets)
@@ -214,7 +238,7 @@ class CodexCollector:
                     b.remaining_percent = 0.0
                     b.severity = "critical"
 
-        self._api_quotas = buckets
+        return buckets, plan_type, credits_info
 
     def _parse_session_jsonl(
         self, path: Path
@@ -319,17 +343,18 @@ class CodexCollector:
                                     prev_totals = cur
 
                                 if in_d + out_d + cr_d + rs_d > 0:
-                                    # Avoid double-counting cached inside input if input >= cached
+                                    # Avoid double-counting cached inside input and reasoning inside output
                                     non_cached_in = max(0, in_d - cr_d) if cr_d <= in_d else in_d
+                                    non_reasoning_out = max(0, out_d - rs_d) if rs_d <= out_d else out_d
                                     cost = estimate_cost_usd(
                                         model,
                                         input_tokens=non_cached_in,
-                                        output_tokens=out_d,
+                                        output_tokens=non_reasoning_out,
                                         cache_read_tokens=cr_d,
                                         reasoning_tokens=rs_d,
                                     )
                                     t_in += non_cached_in
-                                    t_out += out_d
+                                    t_out += non_reasoning_out
                                     t_cr += cr_d
                                     t_rs += rs_d
                                     t_cost += cost
@@ -339,7 +364,7 @@ class CodexCollector:
                                         model=model,
                                         session_id=session_id,
                                         input_tokens=non_cached_in,
-                                        output_tokens=out_d,
+                                        output_tokens=non_reasoning_out,
                                         cache_read_tokens=cr_d,
                                         reasoning_tokens=rs_d,
                                         cost_usd=cost,
@@ -355,7 +380,7 @@ class CodexCollector:
                                             tokens=ev.total_tokens,
                                             session_id=session_id,
                                             message=(
-                                                f"in:{fmt_tokens(non_cached_in)} out:{fmt_tokens(out_d)} "
+                                                f"in:{fmt_tokens(non_cached_in)} out:{fmt_tokens(non_reasoning_out)} "
                                                 f"cache:{fmt_tokens(cr_d)} reason:{fmt_tokens(rs_d)}"
                                             ),
                                         )
@@ -424,8 +449,18 @@ class CodexCollector:
             else "Not signed in (run `codex login`)"
         )
 
+        with self._lock:
+            api_quotas = list(self._api_quotas)
+            local_quotas = list(self._local_quotas)
+            collector_logs = list(self._collector_logs)
+            plan_type = self._plan_type
+            credits_info = self._credits_info
+            last_api_sync = self._last_api_sync
+            api_latency_ms = self._api_latency_ms
+            api_error = self._api_error
+
         all_events: list[TokenEvent] = []
-        all_logs: list[LogEvent] = list(self._collector_logs)
+        all_logs: list[LogEvent] = collector_logs
         sessions: list[SessionInfo] = []
         valid_paths: set[str] = set()
         newest_rl: Optional[tuple[datetime, list[QuotaBucket]]] = None
@@ -448,9 +483,11 @@ class CodexCollector:
 
         self._cache.prune(valid_paths)
         if newest_rl:
-            self._local_quotas = newest_rl[1]
+            local_quotas = list(newest_rl[1])
+            with self._lock:
+                self._local_quotas = list(newest_rl[1])
 
-        quotas = self._api_quotas if self._api_quotas else self._local_quotas
+        quotas = api_quotas if api_quotas else local_quotas
         sessions.sort(
             key=lambda s: s.updated_at or datetime.min.replace(tzinfo=timezone.utc),
             reverse=True,
@@ -460,24 +497,24 @@ class CodexCollector:
         if not installed:
             status = "standby"
             detail = "Waiting for ~/.codex (auto-detects)"
-        elif self._api_quotas and not self._api_error:
+        elif api_quotas and not api_error:
             status = "live"
             detail = "Wham API + Session Logs"
-        elif self._local_quotas:
-            status = "live" if not self._api_error else "local-only"
+        elif local_quotas:
+            status = "live" if not api_error else "local-only"
             detail = "Session Rate Limits + Logs"
         elif all_events:
             status = "local-only"
-            detail = self._api_error[:50] or "Local Session Logs"
+            detail = api_error[:50] or "Local Session Logs"
         else:
             status = "standby"
             detail = auth_detail
 
-        plan = f"Codex {self._plan_type}" if self._plan_type else "OpenAI Codex"
+        plan = f"Codex {plan_type}" if plan_type else "OpenAI Codex"
         extra_meta = {
             "binary": binary or "not installed",
             "auth": auth_detail,
-            "credits": self._credits_info or "—",
+            "credits": credits_info or "—",
             "watch_path": str(cdir),
         }
 
@@ -497,9 +534,9 @@ class CodexCollector:
             logs=all_logs[:250],
             active_sessions=sum(1 for s in sessions if s.status == "active"),
             last_local_sync=now,
-            last_api_sync=self._last_api_sync,
-            api_latency_ms=self._api_latency_ms,
-            api_error=self._api_error,
+            last_api_sync=last_api_sync,
+            api_latency_ms=api_latency_ms,
+            api_error=api_error,
             extra_meta=extra_meta,
         )
         aggregate_token_stats(snap, all_events)
