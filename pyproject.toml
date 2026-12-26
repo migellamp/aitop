@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aitop"
+version = "1.0.0"
+description = "Real-time interactive AI server monitor TUI for Antigravity (AGY), Claude Code, and Codex"
+requires-python = ">=3.10"
+dependencies = [
+    "textual>=0.80.0",
+    "psutil>=5.9.0",
+]
+
+[project.scripts]
+aitop = "aitop.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["aitop*"]

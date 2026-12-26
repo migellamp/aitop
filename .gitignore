@@ -1,0 +1,17 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Local runtime & OS files
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

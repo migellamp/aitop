@@ -1,0 +1,308 @@
+/* aitop — Tokyo-Night / Midnight Slate TUI Theme */
+
+Screen {
+    background: #0b1120;
+    color: #e2e8f0;
+}
+
+#telemetry-header {
+    height: 1;
+    dock: top;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 0 1;
+}
+
+TabbedContent {
+    height: 1fr;
+    background: #0b1120;
+}
+
+Tabs {
+    background: #0f172a;
+    border-bottom: solid #1e293b;
+}
+
+Tab {
+    color: #94a3b8;
+    padding: 0 2;
+}
+
+Tab.-active {
+    color: #38bdf8;
+    text-style: bold;
+    background: #131f36;
+}
+
+Underline > .underline--bar {
+    color: #38bdf8;
+    background: #1e293b;
+}
+
+TabPane {
+    padding: 0 1;
+    background: #0b1120;
+}
+
+/* Overview Tab Layout */
+#overview-scroll {
+    height: 1fr;
+}
+
+#quota-row {
+    height: auto;
+    min-height: 13;
+    margin-bottom: 1;
+}
+
+ProviderQuotaCard {
+    width: 1fr;
+    height: auto;
+    min-height: 12;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+ProviderQuotaCard:hover {
+    border: round #38bdf8;
+    background: #131c2e;
+}
+
+#card-agy {
+    border: round #0ea5e9;
+}
+
+#card-claude {
+    border: round #ea580c;
+}
+
+#card-codex {
+    border: round #10b981;
+    margin-right: 0;
+}
+
+#overview-charts-row {
+    height: 14;
+    margin-bottom: 1;
+}
+
+#overview-timeline {
+    width: 3fr;
+    height: 100%;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#overview-right-chart {
+    width: 2fr;
+    height: 100%;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+}
+
+#overview-activity-box {
+    height: 1fr;
+    min-height: 9;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+}
+
+#overview-activity-title {
+    height: 1;
+    color: #94a3b8;
+    text-style: bold;
+}
+
+#overview-activity-log {
+    height: 1fr;
+    background: #111827;
+    scrollbar-size: 1 1;
+}
+
+/* Charts & Analytics Tab */
+.toolbar-row {
+    height: 3;
+    align: left middle;
+    margin-bottom: 1;
+}
+
+.toolbar-label {
+    width: auto;
+    padding: 1 1 0 0;
+    color: #94a3b8;
+    text-style: bold;
+}
+
+.filter-btn {
+    min-width: 7;
+    height: 3;
+    margin-right: 1;
+    background: #1e293b;
+    color: #cbd5e1;
+    border: none;
+}
+
+.filter-btn.-active {
+    background: #0284c7;
+    color: #ffffff;
+    text-style: bold;
+}
+
+#analytics-charts-top {
+    height: 15;
+    margin-bottom: 1;
+}
+
+#analytics-timeline {
+    width: 1fr;
+    height: 100%;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#analytics-quota-braille {
+    width: 1fr;
+    height: 100%;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+}
+
+#analytics-bottom {
+    height: 1fr;
+    min-height: 10;
+}
+
+#analytics-model-bars {
+    width: 2fr;
+    height: 100%;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+    margin-right: 1;
+}
+
+#analytics-model-table-wrap {
+    width: 3fr;
+    height: 100%;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+}
+
+/* Sessions & Server Tab */
+#sessions-split {
+    height: 1fr;
+}
+
+#sessions-table-box {
+    height: 2fr;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+#server-box {
+    height: 1fr;
+    min-height: 9;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+}
+
+#server-stats-bar {
+    height: 2;
+}
+
+.section-title {
+    height: 1;
+    color: #e2e8f0;
+    text-style: bold;
+    margin-bottom: 0;
+}
+
+DataTable {
+    height: 1fr;
+    background: #111827;
+}
+
+DataTable > .datatable--header {
+    background: #1e293b;
+    color: #38bdf8;
+    text-style: bold;
+}
+
+DataTable > .datatable--cursor {
+    background: #1e3a5f;
+    color: #f8fafc;
+}
+
+/* Live Logs Tab */
+#log-search {
+    width: 28;
+    height: 3;
+    background: #0f172a;
+    border: solid #334155;
+    margin-left: 1;
+}
+
+#log-stream-wrap {
+    height: 1fr;
+    background: #111827;
+    border: round #1e293b;
+    padding: 0 1;
+}
+
+#full-log-view {
+    height: 1fr;
+    background: #111827;
+    scrollbar-size: 1 1;
+}
+
+/* Inspector Tab */
+#inspector-scroll {
+    height: 1fr;
+    background: #111827;
+    border: round #1e293b;
+    padding: 1 2;
+}
+
+#inspector-body {
+    width: 100%;
+    height: auto;
+}
+
+/* Modals */
+HelpModal, SessionDetailModal {
+    align: center middle;
+    background: rgba(2, 6, 23, 0.78);
+}
+
+#help-dialog, #session-dialog {
+    width: 78;
+    max-width: 92%;
+    height: auto;
+    max-height: 88%;
+    background: #0f172a;
+    border: double #38bdf8;
+    padding: 1 2;
+}
+
+#close-help, #close-session {
+    margin-top: 1;
+    width: 100%;
+}
+
+Footer {
+    background: #0f172a;
+    color: #94a3b8;
+}
